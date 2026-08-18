@@ -1,0 +1,72 @@
+name: qwen36-moe
+
+services:
+  vllm:
+    image: ${VLLM_IMAGE:-rocm/vllm:rocm7.14.0_rdna_ubuntu24.04_py3.14_pytorch_2.11.0_vllm_0.23.0}
+    container_name: qwen36-moe
+    restart: unless-stopped
+
+    env_file:
+      - .env
+    environment:
+      # I pesi sono già su disco: nessuna chiamata all'hub all'avvio.
+      HF_HUB_OFFLINE: "1"
+      # Cache Triton dentro il volume montato: su ROCm i layer Gated DeltaNet
+      # sono kernel Triton compilati a runtime, e ricompilarli a ogni riavvio
+      # costa minuti.
+      TRITON_CACHE_DIR: /root/.triton/cache
+
+    # L'immagine parte già con `vllm serve`: la sostituiamo con lo script che
+    # costruisce i flag da .env e sceglie la GPU giusta fra R9700 e iGPU.
+    entrypoint: ["/entrypoint.sh"]
+
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:${HOST_PORT:-8080}:8000"
+
+    volumes:
+      - ./models:/models:ro
+      - ./entrypoint.sh:/entrypoint.sh:ro
+      - ./cache/vllm:/root/.cache/vllm
+      - ./cache/triton:/root/.triton
+      - ./cache/miopen:/root/.cache/miopen
+
+    # --- passaggio della GPU: ROCm, non nvidia-container-toolkit -------------
+    # /dev/kfd  = il driver di calcolo (uno solo, condiviso da tutte le GPU)
+    # /dev/dri  = i nodi render; passati tutti, la selezione della scheda la fa
+    #             l'entrypoint con HIP_VISIBLE_DEVICES
+    devices:
+      - /dev/kfd
+      - /dev/dri
+
+    # GID numerici dell'host: nelle immagini ROCm il gruppo `render` non sempre
+    # esiste con lo stesso nome, i numeri sono più affidabili.
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-990}"
+
+    # ROCm usa ioctl su /dev/kfd che il profilo seccomp di default blocca.
+    security_opt:
+      - seccomp:unconfined
+
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+
+    # Primo avvio: 21 GB da caricare su link PCIe x4 (~8 GB/s teorici) più la
+    # compilazione dei kernel Triton dei 48 layer DeltaNet, che su ROCm avviene
+    # a runtime. Molto più lento del primo avvio su CUDA.
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health', timeout=5).status==200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 1800s
+
+    stop_grace_period: 30s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

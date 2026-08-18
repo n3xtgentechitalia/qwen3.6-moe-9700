@@ -1,0 +1,5 @@
+# Solo per i test unitari: nessuna dipendenza GPU.
+pytest>=8.0
+pyyaml>=6.0
+# scripts/bench.py e i test di integrazione parlano HTTP.
+requests>=2.31
